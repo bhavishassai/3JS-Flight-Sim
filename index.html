@@ -1,0 +1,353 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>A380 Viewer — Dual Runways + Sound + Yaw Control</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <style>
+    html,body { height:100%; margin:0; background:#000; overflow:hidden; }
+    #container { width:100%; height:100vh; position:relative; }
+
+    .overlay {
+      position:absolute; left:12px; top:12px; z-index:10; color:#eee;
+      font-family:system-ui,Segoe UI,Roboto,Arial; font-size:13px;
+      background: rgba(0,0,0,0.35); padding:8px 10px; border-radius:8px;
+      backdrop-filter: blur(4px);
+    }
+
+    #loadingBar {
+      position:absolute; left:50%; top:50%; transform:translate(-50%,-50%);
+      width:60%; max-width:520px; height:14px; background:rgba(255,255,255,0.08);
+      border-radius:8px; overflow:hidden; display:none; z-index:20;
+    }
+    #loadingBar > i {
+      display:block; height:100%; width:0%; background:linear-gradient(90deg, rgba(255,255,255,0.95), rgba(255,255,255,0.6));
+      transition:width 200ms ease;
+    }
+    #loadingText {
+      position:absolute; top:calc(50% + 25px); left:50%; transform:translateX(-50%);
+      color:#fff; font-family:system-ui,Segoe UI,Roboto,Arial; font-size:14px;
+      z-index:21;
+    }
+
+    #hud {
+      position:absolute; right:12px; top:12px; z-index:10; color:#fff;
+      font-family:system-ui,Segoe UI,Roboto,Arial;
+      background:rgba(0,0,0,0.25); padding:8px 10px; border-radius:8px;
+      font-size:12px;
+    }
+  </style>
+</head>
+<body>
+  <div id="container">
+    <div id="overlay" class="overlay">
+      <div><strong>Airbus A380 Viewer — Dual Runways + Realistic Sound</strong></div>
+      <div class="small">Controls: W/S throttle (reversed) · ↑/↓ pitch (reversed) · A/D roll · ←/→ yaw (normal) · Q/E yaw (reversed) · G gear · R reset.</div>
+    </div>
+
+    <div id="loadingBar"><i></i></div>
+    <div id="loadingText">Loading... 0%</div>
+
+    <div id="hud">
+      Throttle: <span id="throttleVal">0</span>% &nbsp;
+      Speed: <span id="speedVal">0</span> m/s &nbsp;
+      Alt: <span id="altVal">0</span> m &nbsp;
+      Gear: <span id="gearVal">down</span>
+    </div>
+  </div>
+
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://unpkg.com/three@0.158.0/build/three.module.js",
+      "three/addons/": "https://unpkg.com/three@0.158.0/examples/jsm/"
+    }
+  }
+  </script>
+
+  <script type="module">
+  import * as THREE from 'three';
+  import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+  import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+  import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
+  import { EXRLoader } from 'three/addons/loaders/EXRLoader.js';
+
+  const container = document.getElementById('container');
+  const loadingBar = document.getElementById('loadingBar');
+  const loadingBarInner = loadingBar.querySelector('i');
+  const loadingText = document.getElementById('loadingText');
+  const throttleEl = document.getElementById('throttleVal');
+  const speedEl = document.getElementById('speedVal');
+  const altEl = document.getElementById('altVal');
+  const gearEl = document.getElementById('gearVal');
+  const overlay = document.getElementById('overlay');
+
+  const MODEL_URL = './models/airbus_a380.glb';
+  const RUNWAY_TEXTURE_URL = './textures/runway_asphalt.jpg';
+  const GRASS_TEXTURE_URL = './textures/grass_seamless.jpg';
+  const SKY_EXR_URL = './textures/sky.exr';
+
+  // Renderer setup
+  const renderer = new THREE.WebGLRenderer({ antialias:true });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio,2));
+  renderer.setSize(container.clientWidth, container.clientHeight);
+  renderer.outputColorSpace = THREE.SRGBColorSpace;
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  renderer.domElement.style.display = 'none';
+  container.appendChild(renderer.domElement);
+
+  // Scene and camera
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(50, container.clientWidth / container.clientHeight, 0.1, 5000);
+  camera.position.set(0,8,30);
+  const controls = new OrbitControls(camera, renderer.domElement);
+  controls.enableDamping = true;
+  controls.enabled = false;
+
+  // Loading manager
+  let readyToStart = false;
+  const manager = new THREE.LoadingManager(
+    () => {
+      loadingBarInner.style.width = '100%';
+      loadingText.textContent = 'Loading... 100%';
+      setTimeout(() => {
+        loadingBar.style.display = 'none';
+        loadingText.style.display = 'none';
+        renderer.domElement.style.display = 'block';
+        readyToStart = true;
+        animate();
+      }, 400);
+    },
+    (url, loaded, total) => {
+      const progress = Math.round((loaded / total) * 100);
+      loadingBarInner.style.width = progress + '%';
+      loadingText.textContent = 'Loading... ' + progress + '%';
+      loadingBar.style.display = 'block';
+    },
+    (url) => console.error('❌ Error loading:', url)
+  );
+
+  // Textures and environment
+  const textureLoader = new THREE.TextureLoader(manager);
+  const grassTexture = textureLoader.load(GRASS_TEXTURE_URL);
+  const runwayTexture = textureLoader.load(RUNWAY_TEXTURE_URL);
+  new EXRLoader(manager).load(SKY_EXR_URL, (texture) => {
+    texture.mapping = THREE.EquirectangularReflectionMapping;
+    scene.background = texture;
+    scene.environment = texture;
+  });
+
+  // Lights
+  const hemi = new THREE.HemisphereLight(0xffffff, 0x444455, 0.6);
+  scene.add(hemi);
+  const sun = new THREE.DirectionalLight(0xffffff,1.0);
+  sun.position.set(100,200,100);
+  sun.castShadow = true;
+  sun.shadow.mapSize.set(2048,2048);
+  scene.add(sun);
+
+  // Ground
+  grassTexture.wrapS = grassTexture.wrapT = THREE.RepeatWrapping;
+  grassTexture.repeat.set(200,200);
+  const grass = new THREE.Mesh(new THREE.PlaneGeometry(4000,4000), new THREE.MeshStandardMaterial({ map: grassTexture }));
+  grass.rotation.x = -Math.PI/2;
+  grass.receiveShadow = true;
+  scene.add(grass);
+
+  // --- Two Runways ---
+  runwayTexture.wrapS = runwayTexture.wrapT = THREE.RepeatWrapping;
+  runwayTexture.repeat.set(1,20);
+  const runwayMat = new THREE.MeshStandardMaterial({ map: runwayTexture });
+
+  const runway1 = new THREE.Mesh(new THREE.PlaneGeometry(40,800), runwayMat);
+  runway1.rotation.x = -Math.PI/2;
+  runway1.position.set(-50,0.02,0);
+  runway1.receiveShadow = true;
+  scene.add(runway1);
+
+  const runway2 = new THREE.Mesh(new THREE.PlaneGeometry(40,800), runwayMat);
+  runway2.rotation.x = -Math.PI/2;
+  runway2.position.set(50,0.02,0);
+  runway2.receiveShadow = true;
+  scene.add(runway2);
+
+  // Center stripes
+  const stripeMat = new THREE.MeshStandardMaterial({ color:0xffffff });
+  for (let i=-9; i<=9; i++){
+    const stripe1 = new THREE.Mesh(new THREE.PlaneGeometry(2,10), stripeMat);
+    stripe1.rotation.x = -Math.PI/2;
+    stripe1.position.set(-50, 0.03, i*35);
+    scene.add(stripe1);
+
+    const stripe2 = stripe1.clone();
+    stripe2.position.x = 50;
+    scene.add(stripe2);
+  }
+
+  // --- Airplane ---
+  const airplane = new THREE.Group();
+  airplane.position.set(-50,1.5,-300);
+  scene.add(airplane);
+  const placeholder = new THREE.Mesh(new THREE.BoxGeometry(15,4,55), new THREE.MeshStandardMaterial({ color:0x8888ff, transparent:true, opacity:0.85 }));
+  airplane.add(placeholder);
+
+  const draco = new DRACOLoader(manager);
+  draco.setDecoderPath('https://unpkg.com/three@0.158.0/examples/jsm/libs/draco/');
+  const gltfLoader = new GLTFLoader(manager);
+  gltfLoader.setDRACOLoader(draco);
+  gltfLoader.load(MODEL_URL, (gltf) => {
+    const model = gltf.scene || gltf.scenes[0];
+    model.traverse(c => { if (c.isMesh) { c.castShadow = c.receiveShadow = true; } });
+    model.scale.setScalar(0.09);
+    model.rotation.y = Math.PI;
+    airplane.add(model);
+    airplane.remove(placeholder);
+  });
+
+  // --- Audio ---
+  const listener = new THREE.AudioListener();
+  camera.add(listener);
+  const engineSound = new THREE.Audio(listener);
+  const windSound = new THREE.Audio(listener);
+  const audioLoader = new THREE.AudioLoader(manager);
+
+  function loadAndPlaySounds() {
+    audioLoader.load('./sounds/jet_engine_loop.mp3', buffer => {
+      engineSound.setBuffer(buffer);
+      engineSound.setLoop(true);
+      engineSound.setVolume(0.2);
+      engineSound.play();
+    });
+    audioLoader.load('./sounds/wind_loop.mp3', buffer => {
+      windSound.setBuffer(buffer);
+      windSound.setLoop(true);
+      windSound.setVolume(0.0);
+      windSound.play();
+    });
+  }
+  // --- Flight state ---
+  const state = {
+    velocity:new THREE.Vector3(), forwardSpeed:0, pitch:0, roll:0, yaw:0,
+    throttle:0, mass:150000, liftFactor:0.015, dragFactor:0.00025, thrustMax:28000,
+    onGround:true, gearDown:true, liftSpeedThreshold:60
+  };
+
+  const keys = {};
+  window.addEventListener('keydown', e => { keys[e.code]=true; if(e.code==='KeyG') state.gearDown=!state.gearDown; });
+  window.addEventListener('keyup', e => keys[e.code]=false);
+
+  window.addEventListener('resize', ()=>{
+    camera.aspect = container.clientWidth / container.clientHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(container.clientWidth, container.clientHeight);
+  });
+
+  function physicsStep(dt){
+    // --- Reversed Throttle ---
+    if(keys['KeyS']) state.throttle = Math.max(0,state.throttle - dt*0.7);
+    if(keys['KeyW']) state.throttle = Math.min(1,state.throttle + dt*0.7);
+    throttleEl.textContent = Math.round(state.throttle*100);
+
+    // --- Controls ---
+    const pitchInput = (keys['ArrowDown']? -1:0) - (keys['ArrowUp']? -1:0);
+    const rollInput  = (keys['KeyA']? -1:0) - (keys['KeyD']? -1:0);
+    const yawInput   = ((keys['ArrowRight']?1:0) - (keys['ArrowLeft']?1:0)) + ((keys['KeyE']?-1:0) - (keys['KeyQ']?-1:0));
+
+    state.pitch += pitchInput*dt*1.5;
+    state.roll += rollInput*dt*1.8;
+    state.yaw += yawInput*dt*1.5;
+
+    state.pitch = THREE.MathUtils.clamp(state.pitch, -0.7, 0.9);
+    state.roll = THREE.MathUtils.clamp(state.roll, -1.2, 1.2);
+
+    const thrust = state.throttle * state.thrustMax;
+    const forward = new THREE.Vector3(0,0,1).applyQuaternion(airplane.quaternion);
+    const accel = forward.clone().multiplyScalar(thrust/state.mass);
+    state.velocity.add(accel.multiplyScalar(dt*60));
+    state.forwardSpeed = state.velocity.dot(forward);
+
+    // --- Lift ---
+    let lift = 0;
+    if(state.forwardSpeed>state.liftSpeedThreshold){
+      const delta = state.forwardSpeed - state.liftSpeedThreshold;
+      lift = state.liftFactor * delta * delta * (1 - Math.abs(state.roll)*0.5);
+      lift *= (1 + Math.sin(state.pitch) * 0.8);
+      if(state.onGround && delta > 10) lift += 0.03 * delta;
+    }
+
+    // Apply lift and gravity
+    state.velocity.y += (lift - 9.81*0.25)*dt;
+
+    // Drag
+    const drag = state.velocity.clone().multiplyScalar(-state.dragFactor * Math.max(1,state.velocity.length()));
+    state.velocity.add(drag.multiplyScalar(dt*40));
+    airplane.position.add(state.velocity.clone().multiplyScalar(dt));
+
+    // Ground collision
+    if(airplane.position.y<=1.5){
+      airplane.position.y=1.5;
+      state.velocity.y=0;
+      state.onGround=true;
+    } else {
+      state.onGround=false;
+    }
+
+    airplane.rotation.set(state.pitch, state.yaw, state.roll);
+
+    // --- Dynamic Audio ---
+    if (engineSound.isPlaying) {
+      const targetVolume = THREE.MathUtils.lerp(0.2, 1.0, state.throttle);
+      const targetRate = THREE.MathUtils.lerp(0.8, 1.6, state.throttle);
+      engineSound.setVolume(targetVolume);
+      engineSound.setPlaybackRate(targetRate);
+    }
+
+    if (windSound.isPlaying) {
+      const windVol = Math.min(1.0, state.forwardSpeed / 250);
+      windSound.setVolume(windVol * 0.5);
+      windSound.setPlaybackRate(1 + windVol * 0.8);
+    }
+
+    speedEl.textContent = Math.round(state.forwardSpeed);
+    altEl.textContent = Math.round(airplane.position.y);
+    gearEl.textContent = state.gearDown ? 'down' : 'up';
+  }
+
+  function updateCamera(dt){
+    const desiredOffset = new THREE.Vector3(0, 6, -40);
+    const worldOffset = desiredOffset.clone().applyQuaternion(airplane.quaternion);
+    const desiredPos = airplane.position.clone().add(worldOffset);
+
+    camera.position.lerp(desiredPos, 0.1);
+    if(camera.position.y < 2) camera.position.y = 2;
+
+    const lookAtTarget = airplane.position.clone().add(new THREE.Vector3(0, 3, 20).applyQuaternion(airplane.quaternion));
+    camera.lookAt(lookAtTarget);
+  }
+
+  const clock = new THREE.Clock();
+  function animate(){
+    if(!readyToStart) return;
+    const dt = Math.min(0.05, clock.getDelta());
+    if(keys['KeyR']){
+      airplane.position.set(-50,1.5,-300);
+      state.velocity.set(0,0,0);
+      state.throttle=0; state.pitch=0; state.roll=0; state.yaw=0; state.gearDown=true;
+    }
+    physicsStep(dt);
+    updateCamera(dt);
+    renderer.render(scene, camera);
+    requestAnimationFrame(animate);
+  }
+
+  overlay.addEventListener('click', async () => {
+    overlay.style.display = 'none';
+    const ctx = listener.context;
+    if (ctx.state === 'suspended') await ctx.resume();
+    loadAndPlaySounds();
+    animate();
+  });
+  </script>
+</body>
+</html>
